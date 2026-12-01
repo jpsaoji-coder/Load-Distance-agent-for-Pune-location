@@ -1,4 +1,5 @@
 import io
+import json
 import math
 import re
 import time
@@ -7,6 +8,7 @@ import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from geopy.geocoders import Nominatim
 
 import engine
@@ -55,6 +57,19 @@ def _lookup(query):
 
 
 @st.cache_data(show_spinner=False, ttl=86400)
+def _google_lookup(query, key):
+    import requests
+    r = requests.get("https://maps.googleapis.com/maps/api/geocode/json",
+                     params={"address": query, "key": key}, timeout=10).json()
+    if r.get("status") == "OK":
+        x = r["results"][0]
+        return x["geometry"]["location"]["lat"], x["geometry"]["location"]["lng"], x["formatted_address"]
+    if r.get("status") == "ZERO_RESULTS":
+        return None
+    raise RuntimeError(r.get("status", "geocoding error"))  # errors are raised, so they are not cached
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
 def _reverse(lat, lng):
     loc = get_geocoder().reverse((lat, lng), timeout=10)
     return loc.address if loc else None
@@ -69,6 +84,13 @@ def geocode(text, hint):
     if m:
         return float(m[1]), float(m[2]), text
     q = f"{text}, {hint}" if hint and hint.lower() not in text.lower() else text
+    if GKEY:  # Google Geocoding API when a key is available, otherwise (or on failure) OpenStreetMap
+        try:
+            res = _google_lookup(q, GKEY)
+            if res:
+                return res
+        except Exception:
+            pass
     try:
         return _lookup(q)
     except Exception:
@@ -85,6 +107,15 @@ with st.sidebar:
     hint = st.text_input("Search region hint", "Pune, India",
                          help="Added to addresses that do not already contain it, so searches stay local.")
     min_saving = st.slider("Suggest a new storage if it saves at least (%)", 1, 20, 3) / 100
+    _secret = ""
+    try:
+        _secret = st.secrets.get("GOOGLE_MAPS_API_KEY", "")
+    except Exception:
+        pass
+    GKEY = st.text_input("Google Maps API key (optional)", value=_secret, type="password",
+                         help="Paste a key with the Maps JavaScript API (and ideally Geocoding API) enabled to get a "
+                              "real Google Map and Google address lookup. Without a key the app shows an "
+                              "OpenStreetMap map instead.").strip()
     st.caption("Address lookup uses OpenStreetMap Nominatim (free, about 1 request per second). "
                "You can always type coordinates as `18.5679, 73.9778` instead.")
 
@@ -156,21 +187,82 @@ def build_map_chart(facs, orders=None, sug=None, link=None):
     return alt.layer(*layers).properties(height=430).interactive()
 
 
+GOOGLE_HTML = """<style>html,body,#map{height:100%;margin:0}</style><div id="map"></div>
+<script>
+const D=__DATA__;
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+window.gm_authFailure=function(){document.getElementById("map").innerHTML="<p style='padding:16px;font-family:sans-serif'>Google rejected the API key. Check that the Maps JavaScript API is enabled, billing is on, and the key is allowed for this website.</p>"};
+function initMap(){
+ const map=new google.maps.Map(document.getElementById("map"),{center:{lat:D.facs[0].lat,lng:D.facs[0].lng},zoom:11,streetViewControl:false});
+ const b=new google.maps.LatLngBounds();
+ D.lines.forEach(l=>{new google.maps.Polyline({map:map,path:[{lat:l.a[0],lng:l.a[1]},{lat:l.b[0],lng:l.b[1]}],strokeColor:l.hot?"#8e44ad":"#3d63a8",strokeOpacity:l.hot?0.95:0.35,strokeWeight:l.hot?4:1.5})});
+ D.orders.forEach(o=>{const p={lat:o.lat,lng:o.lng};b.extend(p);
+  const m=new google.maps.Marker({map:map,position:p,title:o.n,icon:{path:google.maps.SymbolPath.CIRCLE,scale:5+Math.sqrt(o.q)*0.9,fillColor:"#3d63a8",fillOpacity:0.75,strokeColor:"#fff",strokeWeight:1}});
+  const w=new google.maps.InfoWindow({content:"<b>"+esc(o.n)+"</b>"});m.addListener("click",()=>w.open(map,m))});
+ function pin(x,color,tag){const p={lat:x.lat,lng:x.lng};b.extend(p);
+  const m=new google.maps.Marker({map:map,position:p,title:x.n,zIndex:999,icon:{path:"M0 0C-3 -14 -12 -17 -12 -26A12 12 0 1 1 12 -26C12 -17 3 -14 0 0Z",fillColor:color,fillOpacity:1,strokeColor:"#fff",strokeWeight:1.5,scale:1,labelOrigin:new google.maps.Point(0,-26)},label:{text:tag,color:"#fff",fontWeight:"700",fontSize:"12px"}});
+  const w=new google.maps.InfoWindow({content:"<b>"+esc(x.n)+"</b>",disableAutoPan:true});w.open(map,m);m.addListener("click",()=>w.open(map,m))}
+ D.facs.forEach((f,i)=>pin(f,f.hot?"#8e44ad":"#0f6b5c",String(i+1)));
+ if(D.sug)pin(D.sug,"#d97a00","\u2605");
+ map.fitBounds(b,60);
+ google.maps.event.addListenerOnce(map,"idle",()=>{if(map.getZoom()>14)map.setZoom(14)});
+}
+</script>
+<script async src="https://maps.googleapis.com/maps/api/js?key=__KEY__&callback=initMap"></script>"""
+
+LEAFLET_HTML = """<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>html,body,#map{height:100%;margin:0}</style><div id="map"></div>
+<script>
+const D=__DATA__;
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+const map=L.map("map");
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"&copy; OpenStreetMap contributors"}).addTo(map);
+const pts=[];
+D.lines.forEach(l=>L.polyline([l.a,l.b],{color:l.hot?"#8e44ad":"#3d63a8",weight:l.hot?4:1.5,opacity:l.hot?0.95:0.35}).addTo(map));
+D.orders.forEach(o=>{pts.push([o.lat,o.lng]);L.circleMarker([o.lat,o.lng],{radius:4+Math.sqrt(o.q)*0.7,color:"#fff",weight:1,fillColor:"#3d63a8",fillOpacity:0.75}).bindTooltip(esc(o.n)).addTo(map)});
+function pin(x,color,tag){pts.push([x.lat,x.lng]);
+ L.marker([x.lat,x.lng],{icon:L.divIcon({className:"",html:'<div style="background:'+color+';color:#fff;border:2px solid #fff;border-radius:50%;width:26px;height:26px;line-height:22px;text-align:center;font:700 12px sans-serif;box-shadow:0 1px 4px rgba(0,0,0,.4)">'+tag+'</div>',iconSize:[26,26],iconAnchor:[13,13]})}).bindTooltip(esc(x.n),{permanent:true,direction:"top",offset:[0,-14]}).addTo(map)}
+D.facs.forEach((f,i)=>pin(f,f.hot?"#8e44ad":"#0f6b5c",String(i+1)));
+if(D.sug)pin(D.sug,"#d97a00","\u2605");
+map.fitBounds(pts,{padding:[40,40],maxZoom:14});
+</script>"""
+
+
+def map_payload(facs, orders=None, sug=None, link=None):
+    facs = facs.reset_index(drop=True)
+    F = []
+    for r in facs.itertuples():
+        hot = bool(link) and abs(float(r.Lat) - link["fl"]) < 1e-9 and abs(float(r.Lng) - link["fg"]) < 1e-9
+        F.append({"n": str(r.Name), "lat": float(r.Lat), "lng": float(r.Lng), "hot": hot})
+    O, lines = [], []
+    if orders is not None and len(orders):
+        d = engine.distance_matrix(orders["lat"], orders["lng"], facs["Lat"], facs["Lng"], 1.0)
+        for r, j in zip(orders.itertuples(), d.argmin(axis=1)):
+            O.append({"n": f"{r.address} ({float(r.qty):g} units)", "lat": float(r.lat), "lng": float(r.lng),
+                      "q": float(r.qty)})
+            lines.append({"a": [float(r.lat), float(r.lng)], "b": [float(facs["Lat"][j]), float(facs["Lng"][j])],
+                          "hot": bool(link)})
+    S = {"n": "Suggested new storage", "lat": float(sug["lat"]), "lng": float(sug["lng"])} if sug else None
+    return {"facs": F, "orders": O, "lines": lines, "sug": S}
+
+
+def map_html(data, key=""):
+    payload = json.dumps(data).replace("</", "<\\/")
+    page = GOOGLE_HTML.replace("__KEY__", key) if key else LEAFLET_HTML
+    return page.replace("__DATA__", payload)
+
+
 def show_map(facs, orders=None, sug=None, link=None):
-    chart = build_map_chart(facs, orders, sug, link)
-    try:
-        st.altair_chart(chart, use_container_width=True)
-    except TypeError:
-        st.altair_chart(chart)
-    st.caption("Schematic map drawn from coordinates (no map tiles needed). Bigger blue dot = larger order; "
-               "thin lines join each order to its cheapest facility.")
-    with st.expander("Street map (only works if your browser can load map tiles)"):
-        rows = [{"lat": float(r.Lat), "lon": float(r.Lng)} for r in facs.itertuples()]
-        if orders is not None and len(orders):
-            rows += [{"lat": float(r.lat), "lon": float(r.lng)} for r in orders.itertuples()]
-        if sug is not None:
-            rows.append({"lat": float(sug["lat"]), "lon": float(sug["lng"])})
-        st.map(pd.DataFrame(rows))
+    components.html(map_html(map_payload(facs, orders, sug, link), GKEY), height=500)
+    st.caption(("Google Map. " if GKEY else "OpenStreetMap (add a Google Maps API key in the sidebar for Google Maps). ")
+               + "Numbered pins are storage facilities (purple = best for the latest order), blue dots are orders "
+                 "(bigger = larger load), the orange star is the suggested new storage.")
+    with st.expander("Schematic view (no map tiles needed)"):
+        try:
+            st.altair_chart(build_map_chart(facs, orders, sug, link), use_container_width=True)
+        except TypeError:
+            st.altair_chart(build_map_chart(facs, orders, sug, link))
     with st.expander("Show coordinates"):
         st.dataframe(facs[["Name", "Lat", "Lng"]], hide_index=True)
         if sug is not None:
