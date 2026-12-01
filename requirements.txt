@@ -2,3 +2,4 @@ streamlit>=1.40
 pandas
 numpy
 geopy
+requests
